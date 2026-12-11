@@ -4,9 +4,9 @@
   "documentation": "https://github.com/xiaoshi930/qinhua_gas",
   "dependencies": [],
   "codeowners": ["xiaoshi930"],
-  "requirements": ["aiohttp"],
+  "requirements": ["aiohttp", "cryptography"],
   "config_flow": true,
   "iot_class": "cloud_polling",
   "after_dependencies": ["recorder"],
-  "version": "2.5"
+  "version": "3.0"
 }

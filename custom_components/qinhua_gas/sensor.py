@@ -1,14 +1,11 @@
 """Sensor platform for Qinghua Gas integration."""
 from __future__ import annotations
 
-import asyncio
-import json
 import logging
 import math
 from datetime import datetime, timedelta
 from typing import Any
 
-import aiohttp
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
@@ -17,20 +14,27 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfVolume
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
-    DOMAIN,
+    API_LAST_BALANCE,
+    API_USAGE,
+    API_USER_CARD,
+    API_USER_PROFILE,
     CONF_IS_PREPAID,
     CONF_LADDER_LEVEL_1,
     CONF_LADDER_LEVEL_2,
     CONF_LADDER_PRICE_1,
     CONF_LADDER_PRICE_2,
     CONF_LADDER_PRICE_3,
+    CONF_OPENID,
     CONF_YEAR_LADDER_START,
+    DOMAIN,
 )
+from .qhgas_api import QinhuaApiError, QinhuaAuthError, async_call, async_login
 from .statistics import (
     async_import_gas_cost_statistics,
     async_import_gas_statistics,
@@ -46,6 +50,52 @@ DEFAULT_LADDER_PRICE_1 = 2.18
 DEFAULT_LADDER_PRICE_2 = 2.62
 DEFAULT_LADDER_PRICE_3 = 3.27
 DEFAULT_YEAR_LADDER_START = "0101"
+
+# 统一登录网关返回 401 时的提示语（用于实体属性 / 日志）
+AUTH_ERROR_HINT = "登录态失效：本集成用 openid 自动登录，请检查「配置 → 选项」里的 openid 是否有效"
+
+# 客户端异常直接复用 qhgas_api 里的定义，避免两套异常互相不认识
+QinhuaGasAuthError = QinhuaAuthError
+
+
+def _to_float(value: Any, default: float = 0.0) -> float:
+    """把接口里的字符串数字安全转成 float（"null" / "" / None 都回落默认值）。"""
+    try:
+        if value is None or value == "" or value == "null":
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _trim_ms(value: Any) -> str:
+    """去掉时间戳末尾的 .0（如 2026-12-11 20:10:00.0 -> 2026-12-11 20:10:00）。"""
+    text = str(value or "").strip()
+    if text.endswith(".0"):
+        text = text[:-2]
+    return text
+
+
+def _format_address(profile: dict) -> str:
+    """拼出人可读的用气地址：小区/路 + 栋 + 单元 + 层 + 房。"""
+    unit = str(profile.get("unitName") or "").split("  ")[0].strip()
+    road = str(profile.get("road") or "").strip()
+    parts = [
+        unit or road,
+        str(profile.get("cusDom") or "").strip(),
+        str(profile.get("cusDy") or "").strip(),
+        str(profile.get("cusFloor") or "").strip(),
+        str(profile.get("cusRoom") or "").strip(),
+    ]
+    base = parts[0]
+    tail = "".join(
+        f"{value}{suffix}"
+        for value, suffix in zip(parts[1:], ("栋", "单元", "层", "室"))
+        if value and value != "null"
+    )
+    if base and tail:
+        return f"{base}{tail}"
+    return base or tail or road
 
 
 def build_device_info(card_id: str) -> DeviceInfo:
@@ -96,11 +146,16 @@ class QinhuaGasCoordinator(DataUpdateCoordinator):
         )
         self.config = config
         self.last_update_time = datetime.now()
+        # 最近一次认证失败的原因；成功后清空。只在属性里展示，不影响取值。
+        self.auth_error: str | None = None
+        self.last_error: str | None = None
 
         # 初始化持久化存储
         card_id = config.get("card_id", "default")
         self._storage = QinhuaGasStorage(hass, card_id)
         self.data = None
+        # 当前生效的年阶梯参数：接口 params 解析成功就覆盖配置值
+        self._ladder = self._config_ladder()
 
     async def async_load_storage(self) -> None:
         """Load persistent storage data asynchronously."""
@@ -109,78 +164,179 @@ class QinhuaGasCoordinator(DataUpdateCoordinator):
             self.data = dict(self._storage.data)
 
     async def _async_update_data(self):
-        """Fetch data from API."""
+        """抓取燃气数据。
+
+        2026-12 起秦华换成了统一登录网关，链路是：
+            POST /rs/auth {openid, timestamp}   -> token + RSA 公钥
+            每个业务请求：Bearer/Token/Cookie 三件套 + ukey 封包 + 请求体 AES-GCM
+        这里不再需要人手抓 token：只要 openid 就能每轮自动登录，token 过期也无所谓。
+        """
+        openid = str(self.config.get(CONF_OPENID) or "").strip()
+        card_id = str(self.config.get("card_id") or "").strip()
+        if not openid:
+            # 老实例升级上来时没有 openid：历史曲线照画，属性里标明原因，
+            # 用户去「配置 → 选项」补一个 openid 就恢复。
+            self.auth_error = "未配置 openid（请到「配置 → 选项」填写 openid）"
+            _LOGGER.error("秦华燃气未配置 openid，无法自动登录")
+            if self._storage.data.get("dayList"):
+                self.data = dict(self._storage.data)
+                await self._import_statistics(card_id)
+                return self.data
+            raise UpdateFailed("未配置 openid")
+
+        session = async_get_clientsession(self.hass)
         try:
-            card_id = self.config["card_id"]
-            user_name = self.config["user_name"]
-            now_price = self.config["now_price"]
-            token_account = self.config.get("token_account") or self.config.get("token_account", "")
-            token_current_month = self.config.get("token_current_month") or self.config.get("token_current_month", "")
-            token_last_month = self.config.get("token_last_month") or self.config.get("token_last_month", "")
+            auth = await async_login(session, openid)
 
-            # 请求账户信息
-            account_payload = {
-                "cardId": card_id,
-                "userName": user_name,
-                "nowPrice": now_price,
-            }
-            account_data = await self._make_request(
-                account_payload, token_account, "http://wkf.qhgas.com/rs/WX/meterRead"
+            # 没填卡号时用 openid 反查绑定的卡（多卡用户请显式填卡号）
+            if not card_id:
+                cards = await async_call(session, auth, API_USER_CARD, {"userId": openid})
+                if isinstance(cards, list) and cards:
+                    card_id = str(cards[0].get("cardId") or "").strip()
+                if not card_id:
+                    raise QinhuaGasAuthError("该 openid 下没有绑定的燃气卡号，请在选项里填写卡号")
+                self.config["card_id"] = card_id
+
+            profile = await async_call(session, auth, API_USER_PROFILE, {"cardId": card_id})
+            balance_info = await async_call(session, auth, API_LAST_BALANCE, {"cardId": card_id})
+            usage_now = await async_call(
+                session, auth, API_USAGE,
+                {"f_card_id": card_id, "dateType": "本月", "groupname": "day"},
+            )
+            usage_prev = await async_call(
+                session, auth, API_USAGE,
+                {"f_card_id": card_id, "dateType": "上月", "groupname": "day"},
             )
 
-            # 请求本月用量
-            current_month_payload = {
-                "f_card_id": card_id,
-                "dateType": "本月",
-                "groupname": "day",
+            profile = profile if isinstance(profile, dict) else {}
+            balance_info = balance_info if isinstance(balance_info, dict) else {}
+
+            # 气价 / 阶梯参数接口自带，优先用接口的，配置项只作兜底
+            self._ladder = self._parse_ladder_params(profile.get("params")) or self._config_ladder()
+
+            new_days = self._convert_day_list(usage_now) + self._convert_day_list(usage_prev)
+
+            scalars = {
+                "date": _trim_ms(balance_info.get("date")),
+                "balance": _to_float(balance_info.get("balance")),
+                "consumer_name": profile.get("userName") or self.config.get("user_name", ""),
+                "now_price": _to_float(balance_info.get("nowPrice"))
+                or _to_float(profile.get("userlevelId")),
+                "battery_level": _to_float(balance_info.get("battery_level")),
+                "valve_state": balance_info.get("valveState") or "",
+                "signal": _to_float(balance_info.get("signal")),
+                "meter_type": profile.get("meter_types_name") or "",
+                "address": _format_address(profile),
+                "pay_type": profile.get("payType") or "",
+                "user_nature": profile.get("user_nature") or "",
+                "unit_name": profile.get("unitName") or "",
+                "ladder": self._ladder,
             }
-            current_month_data = await self._make_request(
-                current_month_payload, token_current_month, "http://wkf.qhgas.com/rs/WX/getFulseAnalysis"
+
+            # 合并 + 在全量历史上重算费用 + 落盘，一次 executor 搞定
+            merged = await self.hass.async_add_executor_job(
+                self._merge_and_recalc, new_days, scalars
             )
-
-            # 请求上月用量
-            last_month_payload = {
-                "f_card_id": card_id,
-                "dateType": "上月",
-                "groupname": "day",
-            }
-            last_month_data = await self._make_request(
-                last_month_payload, token_last_month, "http://wkf.qhgas.com/rs/WX/getFulseAnalysis"
-            )
-
-            if not account_data:
-                _LOGGER.warning("未获取到账户数据，使用持久化数据")
-                if self._storage.data.get("dayList"):
-                    self.data = dict(self._storage.data)
-                    # 接口不可用也要回填长期统计：能源面板的历史来自本地 dayList，
-                    # 跟接口通不通没关系，否则接口抽风期间面板会一直缺历史
-                    await self._import_statistics(card_id)
-                    return self.data
-                return {}
-
-            # 处理数据
-            processed = self._process_data(account_data, current_month_data, last_month_data)
-
-            # 先更新到持久化存储，再读取到HA
-            if processed:
-                merged = await self.hass.async_add_executor_job(self._storage.update, processed)
-                self.data = merged
-            else:
-                if self._storage.data.get("dayList"):
-                    self.data = dict(self._storage.data)
-                else:
-                    self.data = {}
-
+            self.data = merged
             self.last_update_time = datetime.now()
+            self.auth_error = None
+            self.last_error = None
 
             # 回填 HA 长期统计，供能源面板「燃气消耗 / 成本跟踪」显示历史曲线
             await self._import_statistics(card_id)
 
             return self.data
 
-        except Exception as ex:
+        except QinhuaGasAuthError as ex:
+            # 认证失效：不要把实体打成 unavailable，本地 dayList 照样能画历史曲线，
+            # 只在属性里挂一条「认证状态」，配合日志提醒用户。
+            self.auth_error = str(ex)
+            self.last_error = str(ex)
+            _LOGGER.error("秦华燃气认证失败: %s", ex)
+            if self._storage.data.get("dayList"):
+                self.data = dict(self._storage.data)
+                await self._import_statistics(self.config.get("card_id", ""))
+                return self.data
+            raise UpdateFailed(str(ex)) from ex
+
+        except QinhuaApiError as ex:
+            self.last_error = str(ex)
+            _LOGGER.error("秦华燃气接口报错: %s", ex)
+            if self._storage.data.get("dayList"):
+                self.data = dict(self._storage.data)
+                await self._import_statistics(self.config.get("card_id", ""))
+                return self.data
+            raise UpdateFailed(str(ex)) from ex
+
+        except Exception as ex:  # pylint: disable=broad-except
+            self.last_error = str(ex)
             _LOGGER.error("更新燃气数据失败: %s", ex)
-            raise UpdateFailed(f"Error updating gas data: {ex}")
+            if self._storage.data.get("dayList"):
+                self.data = dict(self._storage.data)
+                await self._import_statistics(self.config.get("card_id", ""))
+                return self.data
+            raise UpdateFailed(f"Error updating gas data: {ex}") from ex
+
+    def _merge_and_recalc(self, new_days: list, scalars: dict) -> dict:
+        """把新日数据并入历史 → 在全量历史上重算日/月/年 → 落盘（同步，跑在 executor）。
+
+        关键点：日费用必须基于**合并后的全量历史**重算，否则年阶梯累计只算到
+        最近两个月，阶梯档位永远判错。storage 只增不删，所以重算不会丢历史。
+        """
+        existing = {
+            item["day"]: item
+            for item in self._storage.data.get("dayList", [])
+            if isinstance(item, dict) and item.get("day")
+        }
+        for item in new_days:
+            if item.get("day"):
+                existing[item["day"]] = item
+
+        days_asc = sorted(existing.values(), key=lambda x: x["day"])
+        days_asc = self._calculate_daily_cost(days_asc)
+        month_list = self._process_month_data(days_asc)
+
+        payload = dict(scalars)
+        payload["dayList"] = days_asc
+        payload["monthList"] = month_list
+        return self._storage.update(payload)
+
+    def _config_ladder(self) -> dict[str, float]:
+        """配置项里的阶梯参数（接口解析失败时兜底）。"""
+        return {
+            "ladder_level_1": self.config.get(CONF_LADDER_LEVEL_1, DEFAULT_LADDER_LEVEL_1),
+            "ladder_level_2": self.config.get(CONF_LADDER_LEVEL_2, DEFAULT_LADDER_LEVEL_2),
+            "ladder_price_1": self.config.get(CONF_LADDER_PRICE_1, DEFAULT_LADDER_PRICE_1),
+            "ladder_price_2": self.config.get(CONF_LADDER_PRICE_2, DEFAULT_LADDER_PRICE_2),
+            "ladder_price_3": self.config.get(CONF_LADDER_PRICE_3, DEFAULT_LADDER_PRICE_3),
+        }
+
+    @staticmethod
+    def _parse_ladder_params(params: Any) -> dict[str, float] | None:
+        """从 uwlj 返回的 params 竖线串里解析年阶梯气价。
+
+        实测串形如 `...|2.14|480|2.57|660|3.21|...`，即「价1|档1|价2|档2|价3」。
+        串里还混着壁挂炉等其它价目表，取第一个满足 价1<价2<价3 且 档1<档2 的
+        五元组，正好是民用阶梯。解析不出来就返回 None，交给配置兜底。
+        """
+        if not isinstance(params, str) or "|" not in params:
+            return None
+        tokens = params.split("|")
+        for i in range(len(tokens) - 4):
+            try:
+                nums = [float(x) for x in tokens[i:i + 5]]
+            except (TypeError, ValueError):
+                continue
+            p1, l1, p2, l2, p3 = nums
+            if p1 < p2 < p3 and 0 < l1 < l2 and l1.is_integer() and l2.is_integer():
+                return {
+                    "ladder_level_1": l1,
+                    "ladder_level_2": l2,
+                    "ladder_price_1": p1,
+                    "ladder_price_2": p2,
+                    "ladder_price_3": p3,
+                }
+        return None
 
     async def _import_statistics(self, card_id: str) -> None:
         """把历史日用气量 / 日燃气费回填到 HA 长期统计（能源面板依赖它）。
@@ -201,88 +357,8 @@ class QinhuaGasCoordinator(DataUpdateCoordinator):
         except Exception as ex:  # pylint: disable=broad-except
             _LOGGER.warning("导入燃气费长期统计失败: %s", ex)
 
-    async def _make_request(self, data: dict, token: str, url: str) -> dict[str, Any] | None:
-        """Make HTTP request with given data and token."""
-        payload = {
-            "data": data,
-            "tokenS": token,
-        }
-        json_payload = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    url,
-                    data=json_payload,
-                    headers={
-                        "Content-Type": "application/json",
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) WindowsWechat(0x63090b19) XWEB/14185 Flue",
-                        "Accept": "application/json, text/plain, */*",
-                        "X-Requested-With": "XMLHttpRequest",
-                        "Origin": "http://wkf.qhgas.com",
-                        "Accept-Language": "zh-CN,zh;q=0.9",
-                    },
-                    timeout=aiohttp.ClientTimeout(total=10),
-                ) as response:
-                    if response.status == 200:
-                        return await response.json()
-                    else:
-                        response_text = await response.text()
-                        _LOGGER.error("请求失败 status=%s url=%s response=%s", response.status, url, response_text)
-                        return None
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
-            # 超时（TimeoutError 的 str 为空）也在这里兜住，返回 None 让上层回退持久化数据
-            _LOGGER.warning("请求失败或超时: %s url=%s", err or "Timeout", url)
-            return None
-
-    def _process_data(self, account_data, current_month_data, last_month_data):
-        """Process raw API data into standardized format."""
-        try:
-            # 解析账户信息
-            balance = 0
-            date_str = ""
-            consumer_name = ""
-            if account_data and isinstance(account_data, list) and len(account_data) > 0:
-                first_record = account_data[0]
-                balance = float(first_record.get("f_jval", 0))
-                date_str = first_record.get("f_hand_date", "")
-                # 清理日期末尾的 .0 后缀（如 "2026-05-29 20:10:00.0"）
-                if date_str and date_str.endswith(".0"):
-                    date_str = date_str[:-2]
-                consumer_name = self.config.get("user_name", "")
-
-            # 合并本月和上月的日数据
-            day_list_raw = []
-            if current_month_data and isinstance(current_month_data, list):
-                day_list_raw.extend(current_month_data)
-            if last_month_data and isinstance(last_month_data, list):
-                day_list_raw.extend(last_month_data)
-
-            # 转换为标准日数据格式
-            day_list = self._convert_day_list(day_list_raw)
-
-            # 计算每日费用
-            day_list = self._calculate_daily_cost(day_list)
-            day_list.reverse()  # 改为最新日期在前
-
-            # 处理月数据
-            month_list = self._process_month_data(day_list)
-
-            # 处理年数据
-            year_list = self._process_year_data(month_list)
-
-            return {
-                "date": date_str,
-                "balance": balance,
-                "dayList": day_list,
-                "monthList": month_list,
-                "yearList": year_list,
-                "consumer_name": consumer_name,
-            }
-        except Exception as ex:
-            _LOGGER.error("处理燃气数据失败: %s", ex)
-            return {}
-
+    # 请求构造 / 响应解析全部搬到 qhgas_api.py（登录 + ukey 封包 + 响应解密）
+    # 业务数据由 qhgas_api 直接返回 JSON，这里只做结构归一
     def _convert_day_list(self, raw_data: list) -> list:
         """Convert raw daily data to standard format.
 
@@ -348,12 +424,17 @@ class QinhuaGasCoordinator(DataUpdateCoordinator):
         return ""
 
     def _calculate_daily_cost(self, day_list: list) -> list:
-        """Calculate daily gas cost based on year-ladder billing."""
-        ladder_level_1 = self.config.get(CONF_LADDER_LEVEL_1, DEFAULT_LADDER_LEVEL_1)
-        ladder_level_2 = self.config.get(CONF_LADDER_LEVEL_2, DEFAULT_LADDER_LEVEL_2)
-        price_1 = self.config.get(CONF_LADDER_PRICE_1, DEFAULT_LADDER_PRICE_1)
-        price_2 = self.config.get(CONF_LADDER_PRICE_2, DEFAULT_LADDER_PRICE_2)
-        price_3 = self.config.get(CONF_LADDER_PRICE_3, DEFAULT_LADDER_PRICE_3)
+        """Calculate daily gas cost based on year-ladder billing.
+
+        阶梯参数优先取接口（uwlj.params 解析出来的），解析失败才用配置值——
+        这样气价调整后用户不用再去改集成选项。
+        """
+        ladder = self._ladder or self._config_ladder()
+        ladder_level_1 = ladder["ladder_level_1"]
+        ladder_level_2 = ladder["ladder_level_2"]
+        price_1 = ladder["ladder_price_1"]
+        price_2 = ladder["ladder_price_2"]
+        price_3 = ladder["ladder_price_3"]
         year_ladder_start = self.config.get(CONF_YEAR_LADDER_START, DEFAULT_YEAR_LADDER_START)
 
         for item in day_list:
@@ -546,14 +627,25 @@ class QinhuaGasSensor(SensorEntity):
                 "daylist": self.coordinator.data.get("dayList", []),
                 "monthlist": self.coordinator.data.get("monthList", []),
                 "yearlist": self.coordinator.data.get("yearList", []),
+                # 表况：物联网表才有这几项，普通卡表为空
+                "表型号": self.coordinator.data.get("meter_type", ""),
+                "当前气价": self.coordinator.data.get("now_price", 0),
+                "电池电量": self.coordinator.data.get("battery_level", 0),
+                "阀门状态": self.coordinator.data.get("valve_state", ""),
+                "信号强度": self.coordinator.data.get("signal", 0),
+                "缴费方式": self.coordinator.data.get("pay_type", ""),
+                "用气性质": self.coordinator.data.get("user_nature", ""),
+                "用气地址": self.coordinator.data.get("address", ""),
+                "户名": self.coordinator.data.get("consumer_name", ""),
             })
 
-        # 计费标准信息
-        ladder_level_1 = self.config.get(CONF_LADDER_LEVEL_1, DEFAULT_LADDER_LEVEL_1)
-        ladder_level_2 = self.config.get(CONF_LADDER_LEVEL_2, DEFAULT_LADDER_LEVEL_2)
-        price_1 = self.config.get(CONF_LADDER_PRICE_1, DEFAULT_LADDER_PRICE_1)
-        price_2 = self.config.get(CONF_LADDER_PRICE_2, DEFAULT_LADDER_PRICE_2)
-        price_3 = self.config.get(CONF_LADDER_PRICE_3, DEFAULT_LADDER_PRICE_3)
+        # 计费标准信息（阶梯参数优先用接口 params 解析出来的）
+        ladder = self.coordinator._ladder or self.coordinator._config_ladder()
+        ladder_level_1 = ladder["ladder_level_1"]
+        ladder_level_2 = ladder["ladder_level_2"]
+        price_1 = ladder["ladder_price_1"]
+        price_2 = ladder["ladder_price_2"]
+        price_3 = ladder["ladder_price_3"]
         year_ladder_start = self.config.get(CONF_YEAR_LADDER_START, DEFAULT_YEAR_LADDER_START)
 
         billing_attrs = {"计费标准": "年阶梯"}
@@ -593,6 +685,8 @@ class QinhuaGasSensor(SensorEntity):
 
         attrs["数据源"] = "秦华燃气"
         attrs["最后同步日期"] = self.coordinator.last_update_time.strftime("%Y-%m-%d %H:%M:%S")
+        attrs["认证方式"] = "openid 自动登录（Bearer + ukey 封包）"
+        attrs["认证状态"] = self.coordinator.auth_error or "正常"
 
         return attrs
 
@@ -609,8 +703,9 @@ class QinhuaGasSensor(SensorEntity):
             sorted_days = sorted(day_list, key=lambda x: x["day"], reverse=True)
             latest_day_data = sorted_days[0]
 
-            ladder_level_1 = self.config.get(CONF_LADDER_LEVEL_1, DEFAULT_LADDER_LEVEL_1)
-            ladder_level_2 = self.config.get(CONF_LADDER_LEVEL_2, DEFAULT_LADDER_LEVEL_2)
+            ladder = self.coordinator._ladder or self.coordinator._config_ladder()
+            ladder_level_1 = ladder["ladder_level_1"]
+            ladder_level_2 = ladder["ladder_level_2"]
             year_ladder_start = self.config.get(CONF_YEAR_LADDER_START, DEFAULT_YEAR_LADDER_START)
 
             current_day = latest_day_data["day"]

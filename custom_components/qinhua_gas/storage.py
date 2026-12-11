@@ -124,6 +124,23 @@ class QinhuaGasStorage:
             "consumer_name", self._data.get("consumer_name", "")
         )
 
+        # 表况 / 气价等附加字段：有就覆盖，没有就保留上次的
+        # （接口偶发不返回这几项时不至于把已有值冲成空）
+        for key in (
+            "now_price",
+            "battery_level",
+            "valve_state",
+            "signal",
+            "meter_type",
+            "address",
+            "pay_type",
+            "user_nature",
+            "unit_name",
+            "ladder",
+        ):
+            if key in new_data and new_data[key] not in (None, ""):
+                self._data[key] = new_data[key]
+
         # Merge dayList by "day"
         if "dayList" in new_data:
             self._data["dayList"] = self._merge_list_by_key(
